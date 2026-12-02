@@ -87,6 +87,8 @@
   .addbtn:disabled{background:rgba(35,48,42,.3);cursor:default;}
   .empty-note{color:rgba(35,48,42,.6);font-size:14px;padding:8px 4px;}
   .fieldlabel{font-size:13px;color:rgba(35,48,42,.7);display:block;margin-bottom:6px;}
+  .addbtn.action{margin-bottom:8px;}
+  .clearbtn.danger{color:#A23B1F;border-color:rgba(162,59,31,.4);}
   .recur-row{display:flex;align-items:center;gap:8px;font-size:14px;color:rgba(35,48,42,.85);margin:16px 0 20px;}
 
   /* ---- Wochentag-Auswahl ---- */
@@ -157,7 +159,8 @@
 
   <div class="hall-legend">
     <span><span class="sw" style="background:#C1502E;"></span>einmalig</span>
-    <span><span class="sw" style="background:#3E6B8A;"></span>Regeltermin 🔁</span>
+    <span><span class="sw" style="background:#3E6B8A;"></span>wöchentlich</span>
+    <span><span class="sw" style="background:#E8912D;"></span>alle 2 Wochen</span>
   </div>
 
   <div id="hallRows"></div>
@@ -191,7 +194,7 @@
 <div class="sheet-overlay" id="hallCreateOverlay">
   <div class="sheet" onclick="event.stopPropagation()">
     <div class="sheet-header">
-      <div class="sheet-title">Termin hinzufügen</div>
+      <div class="sheet-title" id="hallFormTitle">Termin hinzufügen</div>
       <button class="closebtn" id="hallCreateClose">✕</button>
     </div>
 
@@ -215,10 +218,11 @@
     <label class="fieldlabel" style="margin-top:16px;">Name</label>
     <input type="text" id="hallTitleInput" placeholder="Name eintragen" maxlength="50" />
 
-    <label class="recur-row">
-      <input type="checkbox" id="hallRecurringCheck" />
-      Wiederholt sich jede Woche
-    </label>
+    <div id="recurSection">
+      <label class="fieldlabel">Wiederholung</label>
+      <div class="weekday-pick" id="recurPick"></div>
+    </div>
+    <div style="height:18px;"></div>
 
     <button class="addbtn" id="hallCreateConfirm">Termin speichern</button>
   </div>
@@ -231,14 +235,14 @@
       <button class="closebtn" id="hallViewClose">✕</button>
     </div>
     <div id="hallViewDetails" style="margin-bottom:18px;color:#23302A;font-size:15px;line-height:1.5;"></div>
-    <button class="clearbtn" id="hallDeleteBtn">Termin löschen</button>
+    <div id="hallViewActions"></div>
   </div>
 </div>
 
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
   import {
-    getDatabase, ref, onValue, set, remove, push
+    getDatabase, ref, onValue, set, remove, push, update
   } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
 
   const firebaseConfig = {
@@ -553,14 +557,26 @@
   const HALL_END_MIN = 20 * 60;
   const HOUR_VALUES = Array.from({length: 13}, (_, i) => 8 + i); // 8..20
   const MINUTE_VALUES = [0, 15, 30, 45];
+  const WEEKDAYS_LONG = ["Montag","Dienstag","Mittwoch","Donnerstag","Freitag","Samstag","Sonntag"];
+
+  const COLOR_ONCE = "#C1502E";
+  const COLOR_WEEKLY = "#3E6B8A";
+  const COLOR_BIWEEKLY = "#E8912D";
+  const RECUR_OPTIONS = [
+    { key: "once",     label: "Einmalig" },
+    { key: "weekly",   label: "Wöchentlich" },
+    { key: "biweekly", label: "Alle 2 Wochen" },
+  ];
 
   let hallEvents = {};
-  let pendingDeleteId = null;
   let selectedWeekday = 0;
   let selectedHour = 9;
   let selectedMinute = 0;
   let selectedEndHour = 10;
   let selectedEndMinute = 0;
+  let selectedRecurrence = "once";
+  let formMode = { type: "create" };
+  let formBaseMonday = null;
 
   function getMonday(d){
     const date = new Date(d);
@@ -580,8 +596,32 @@
     return 1 + Math.round(diff / 7);
   }
 
-  function timeLabel(min){
-    return `${pad(Math.floor(min/60))}:${pad(min%60)}`;
+  const timeLabel = min => `${pad(Math.floor(min/60))}:${pad(min%60)}`;
+  const parseKey = k => { const [y,m,d] = k.split("-").map(Number); return new Date(y, m-1, d); };
+  const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+  const weeksBetween = (a, b) => Math.round((getMonday(b) - getMonday(a)) / (7 * 86400000));
+
+  // Alte Einträge kennen nur "recurring: true/false" → als wöchentlich bzw. einmalig behandeln
+  const recurrenceOf = ev => ev.recurrence || (ev.recurring ? "weekly" : "once");
+
+  function colorOf(ev){
+    const r = ev.detachedType || recurrenceOf(ev);
+    if (r === "biweekly") return COLOR_BIWEEKLY;
+    if (r === "weekly") return COLOR_WEEKLY;
+    return COLOR_ONCE;
+  }
+
+  function occursOn(ev, date, dKey, wdIdx){
+    const rec = recurrenceOf(ev);
+    if (rec === "once") return ev.date === dKey;
+    if (ev.weekday !== wdIdx) return false;
+    if (ev.exceptions && ev.exceptions[dKey]) return false;
+    if (ev.seriesStart && dKey < ev.seriesStart) return false;
+    if (rec === "biweekly"){
+      const anchor = ev.anchor || ev.seriesStart;
+      if (anchor && weeksBetween(parseKey(anchor), date) % 2 !== 0) return false;
+    }
+    return true;
   }
 
   onValue(ref(db, "hallEvents"), snap => {
@@ -591,7 +631,7 @@
 
   function renderHallWeek(){
     const monday = hallCursor;
-    const sunday = new Date(monday); sunday.setDate(sunday.getDate() + 6);
+    const sunday = addDays(monday, 6);
     const fmt = d => `${pad(d.getDate())}.${pad(d.getMonth()+1)}.`;
     document.getElementById("hallWeekLabel").textContent =
       `KW ${getISOWeek(monday)}  ·  ${fmt(monday)} – ${fmt(sunday)}`;
@@ -601,7 +641,7 @@
     const today = new Date();
 
     for (let i = 0; i < 7; i++){
-      const date = new Date(monday); date.setDate(date.getDate() + i);
+      const date = addDays(monday, i);
       const dKey = dateKey(date);
       const isToday = isSameDay(date, today);
 
@@ -617,7 +657,7 @@
       chipsWrap.className = "hall-chips";
 
       const dayEvents = Object.entries(hallEvents)
-        .filter(([, ev]) => ev.recurring ? ev.weekday === i : ev.date === dKey)
+        .filter(([, ev]) => occursOn(ev, date, dKey, i))
         .sort((a, b) => a[1].startMinutes - b[1].startMinutes);
 
       if (dayEvents.length === 0){
@@ -629,10 +669,10 @@
         dayEvents.forEach(([id, ev]) => {
           const chip = document.createElement("div");
           chip.className = "hall-chip";
-          chip.style.setProperty("--c", ev.recurring ? "#3E6B8A" : "#C1502E");
+          chip.style.setProperty("--c", colorOf(ev));
           const endLabel = ev.endMinutes != null ? `–${timeLabel(ev.endMinutes)}` : "";
-          chip.innerHTML = `<div class="ti">${escapeHtml(ev.title)}${ev.recurring ? " 🔁" : ""}</div><div class="tm">${timeLabel(ev.startMinutes)}${endLabel} Uhr</div>`;
-          chip.onclick = () => openViewEvent(id, ev);
+          chip.innerHTML = `<div class="ti">${escapeHtml(ev.title)}</div><div class="tm">${timeLabel(ev.startMinutes)}${endLabel} Uhr</div>`;
+          chip.onclick = () => openViewEvent(id, ev, dKey);
           chipsWrap.appendChild(chip);
         });
       }
@@ -651,6 +691,7 @@
     renderHallWeek();
   };
 
+  // ---------- Formular (Anlegen / Bearbeiten) ----------
   function renderWeekdayPick(){
     const wrap = document.getElementById("weekdayPick");
     wrap.innerHTML = "";
@@ -660,6 +701,22 @@
       b.className = "wd-btn" + (i === selectedWeekday ? " selected" : "");
       b.textContent = wd;
       b.onclick = () => { selectedWeekday = i; renderWeekdayPick(); };
+      wrap.appendChild(b);
+    });
+  }
+
+  function renderRecurPick(){
+    const wrap = document.getElementById("recurPick");
+    wrap.innerHTML = "";
+    const opts = formMode.type === "editSeries"
+      ? RECUR_OPTIONS.filter(o => o.key !== "once")
+      : RECUR_OPTIONS;
+    opts.forEach(o => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "wd-btn" + (o.key === selectedRecurrence ? " selected" : "");
+      b.textContent = o.label;
+      b.onclick = () => { selectedRecurrence = o.key; renderRecurPick(); };
       wrap.appendChild(b);
     });
   }
@@ -694,10 +751,13 @@
         if (snap) el.scrollTo({ top: closest.offsetTop - itemH, behavior: "smooth" });
       }
     }
-    el.addEventListener("scroll", () => {
+    // alten Listener entfernen, damit sie sich beim erneuten Öffnen nicht stapeln
+    if (el._onScroll) el.removeEventListener("scroll", el._onScroll);
+    el._onScroll = () => {
       clearTimeout(timer);
       timer = setTimeout(() => syncSelection(true), 120);
-    });
+    };
+    el.addEventListener("scroll", el._onScroll);
 
     requestAnimationFrame(() => {
       const items = el.querySelectorAll(".wheel-item");
@@ -708,29 +768,59 @@
     });
   }
 
-  function openHallCreate(){
-    selectedWeekday = (new Date().getDay() + 6) % 7;
-    selectedHour = 9;
-    selectedMinute = 0;
-    selectedEndHour = 10;
-    selectedEndMinute = 0;
-    document.getElementById("hallTitleInput").value = "";
-    document.getElementById("hallRecurringCheck").checked = false;
+  // mode: {type:"create"} | {type:"editOnce", id, ev} | {type:"editOccurrence", id, ev, occKey} | {type:"editSeries", id, ev, occKey}
+  function openForm(mode){
+    formMode = mode;
+    const ev = mode.ev;
+    let start, end, title;
+
+    if (mode.type === "create"){
+      formBaseMonday = new Date(hallCursor);
+      selectedWeekday = (new Date().getDay() + 6) % 7;
+      start = 9 * 60; end = 10 * 60; title = "";
+      selectedRecurrence = "once";
+    } else {
+      const refDate = parseKey(mode.type === "editOnce" ? ev.date : mode.occKey);
+      formBaseMonday = getMonday(refDate);
+      selectedWeekday = mode.type === "editOnce" ? (refDate.getDay() + 6) % 7 : ev.weekday;
+      start = ev.startMinutes;
+      end = ev.endMinutes != null ? ev.endMinutes : Math.min(ev.startMinutes + 60, HALL_END_MIN);
+      title = ev.title;
+      selectedRecurrence = mode.type === "editOccurrence" ? "once" : recurrenceOf(ev);
+    }
+
+    selectedHour = Math.floor(start / 60);
+    selectedMinute = start % 60;
+    selectedEndHour = Math.floor(end / 60);
+    selectedEndMinute = end % 60;
+
+    const titles = {
+      create: "Termin hinzufügen",
+      editOnce: "Termin bearbeiten",
+      editOccurrence: "Diesen Termin bearbeiten",
+      editSeries: "Ganze Serie bearbeiten",
+    };
+    document.getElementById("hallFormTitle").textContent = titles[mode.type];
+    document.getElementById("hallTitleInput").value = title;
+    document.getElementById("recurSection").style.display = mode.type === "editOccurrence" ? "none" : "block";
+
     renderWeekdayPick();
-    setupWheel("hourWheel", HOUR_VALUES, 9, v => selectedHour = v);
-    setupWheel("minuteWheel", MINUTE_VALUES, 0, v => selectedMinute = v);
-    setupWheel("hourWheelEnd", HOUR_VALUES, 10, v => selectedEndHour = v);
-    setupWheel("minuteWheelEnd", MINUTE_VALUES, 0, v => selectedEndMinute = v);
+    renderRecurPick();
+    setupWheel("hourWheel", HOUR_VALUES, selectedHour, v => selectedHour = v);
+    setupWheel("minuteWheel", MINUTE_VALUES, selectedMinute, v => selectedMinute = v);
+    setupWheel("hourWheelEnd", HOUR_VALUES, selectedEndHour, v => selectedEndHour = v);
+    setupWheel("minuteWheelEnd", MINUTE_VALUES, selectedEndMinute, v => selectedEndMinute = v);
     document.getElementById("hallCreateOverlay").classList.add("open");
   }
-  document.getElementById("hallAddBtn").onclick = openHallCreate;
-  document.getElementById("hallCreateClose").onclick = () => document.getElementById("hallCreateOverlay").classList.remove("open");
-  document.getElementById("hallCreateOverlay").onclick = () => document.getElementById("hallCreateOverlay").classList.remove("open");
+
+  const closeForm = () => document.getElementById("hallCreateOverlay").classList.remove("open");
+  document.getElementById("hallAddBtn").onclick = () => openForm({ type: "create" });
+  document.getElementById("hallCreateClose").onclick = closeForm;
+  document.getElementById("hallCreateOverlay").onclick = closeForm;
 
   document.getElementById("hallCreateConfirm").onclick = () => {
     const title = document.getElementById("hallTitleInput").value.trim();
     if (!title){ alert("Bitte einen Namen eingeben."); return; }
-    const recurring = document.getElementById("hallRecurringCheck").checked;
     const startMinutes = selectedHour * 60 + selectedMinute;
     const endMinutes = selectedEndHour * 60 + selectedEndMinute;
 
@@ -747,41 +837,106 @@
       return;
     }
 
-    const date = new Date(hallCursor); date.setDate(date.getDate() + selectedWeekday);
-    const dKey = dateKey(date);
+    const dKey = dateKey(addDays(formBaseMonday, selectedWeekday));
+    const base = { title, startMinutes, endMinutes, weekday: selectedWeekday };
+    const rec = selectedRecurrence;
+    const m = formMode;
 
-    const newRef = push(ref(db, "hallEvents"));
-    set(newRef, {
-      title,
-      date: recurring ? null : dKey,
-      weekday: selectedWeekday,
-      startMinutes,
-      endMinutes,
-      recurring,
-    });
-    document.getElementById("hallCreateOverlay").classList.remove("open");
+    const onceData = extra => ({ ...base, recurrence: "once", recurring: false, date: dKey, ...extra });
+    const seriesData = () => ({ ...base, recurrence: rec, recurring: true, seriesStart: dKey });
+
+    if (m.type === "create"){
+      set(push(ref(db, "hallEvents")), rec === "once" ? onceData({}) : seriesData());
+    }
+    else if (m.type === "editOnce"){
+      const data = rec === "once"
+        ? onceData({ detachedFrom: m.ev.detachedFrom || null, detachedType: m.ev.detachedType || null })
+        : seriesData();
+      set(ref(db, `hallEvents/${m.id}`), data);
+    }
+    else if (m.type === "editOccurrence"){
+      // Serientermin an diesem Datum ausblenden und als eigenen Einzeltermin neu anlegen
+      const newKey = push(ref(db, "hallEvents")).key;
+      update(ref(db), {
+        [`hallEvents/${m.id}/exceptions/${m.occKey}`]: true,
+        [`hallEvents/${newKey}`]: onceData({ detachedFrom: m.id, detachedType: recurrenceOf(m.ev) }),
+      });
+    }
+    else if (m.type === "editSeries"){
+      let seriesStart = m.ev.seriesStart || null;
+      if (seriesStart) seriesStart = dateKey(addDays(getMonday(parseKey(seriesStart)), selectedWeekday));
+      let anchor = m.ev.anchor || null;
+      if (rec === "biweekly" && recurrenceOf(m.ev) !== "biweekly") anchor = dKey; // aktuelle Woche bleibt "dran"
+      if (rec !== "biweekly") anchor = null;
+      update(ref(db, `hallEvents/${m.id}`), {
+        ...base, recurrence: rec, recurring: true, seriesStart, anchor, date: null,
+      });
+    }
+    closeForm();
   };
 
-  function openViewEvent(id, ev){
-    pendingDeleteId = id;
-    const recurNote = ev.recurring
-      ? "<br><strong>Regeltermin</strong> – wiederholt sich jede Woche."
-      : "";
+  // ---------- Detailansicht ----------
+  const closeView = () => document.getElementById("hallViewOverlay").classList.remove("open");
+
+  function actionBtn(label, cls, fn){
+    const b = document.createElement("button");
+    b.className = cls;
+    b.textContent = label;
+    b.onclick = fn;
+    return b;
+  }
+
+  function openViewEvent(id, ev, occKey){
+    const rec = recurrenceOf(ev);
+    const d = parseKey(occKey);
+    const dateText = `${WEEKDAYS_LONG[(d.getDay()+6)%7]}, ${pad(d.getDate())}.${pad(d.getMonth()+1)}.${d.getFullYear()}`;
+    let note = "";
+    if (rec === "weekly") note = "<br><strong>Regeltermin</strong> – jede Woche.";
+    else if (rec === "biweekly") note = "<br><strong>Regeltermin</strong> – alle 2 Wochen.";
+    else if (ev.detachedFrom) note = "<br><em>Einzeln geänderter Termin aus einer Serie.</em>";
     const endLabel = ev.endMinutes != null ? ` – ${timeLabel(ev.endMinutes)}` : "";
     document.getElementById("hallViewDetails").innerHTML =
-      `<strong>${escapeHtml(ev.title)}</strong><br>${timeLabel(ev.startMinutes)}${endLabel} Uhr${recurNote}`;
+      `<strong>${escapeHtml(ev.title)}</strong><br>${dateText}<br>${timeLabel(ev.startMinutes)}${endLabel} Uhr${note}`;
+
+    const actions = document.getElementById("hallViewActions");
+    actions.innerHTML = "";
+
+    if (rec === "once"){
+      actions.appendChild(actionBtn("Bearbeiten", "addbtn action", () => {
+        closeView(); openForm({ type: "editOnce", id, ev });
+      }));
+      actions.appendChild(actionBtn("Termin löschen", "clearbtn danger", () => {
+        if (!confirm("Diesen Termin wirklich löschen?")) return;
+        remove(ref(db, `hallEvents/${id}`));
+        closeView();
+      }));
+    } else {
+      actions.appendChild(actionBtn("Nur diesen Termin bearbeiten", "addbtn action", () => {
+        closeView(); openForm({ type: "editOccurrence", id, ev, occKey });
+      }));
+      actions.appendChild(actionBtn("Ganze Serie bearbeiten", "clearbtn", () => {
+        closeView(); openForm({ type: "editSeries", id, ev, occKey });
+      }));
+      actions.appendChild(actionBtn("Nur diesen Termin löschen", "clearbtn danger", () => {
+        if (!confirm(`Den Termin am ${dateText} löschen? Die restliche Serie bleibt bestehen.`)) return;
+        set(ref(db, `hallEvents/${id}/exceptions/${occKey}`), true);
+        closeView();
+      }));
+      actions.appendChild(actionBtn("Ganze Serie löschen", "clearbtn danger", () => {
+        if (!confirm("Die komplette Serie löschen? Einzeln geänderte Termine dieser Serie werden ebenfalls entfernt.")) return;
+        const updates = { [`hallEvents/${id}`]: null };
+        Object.entries(hallEvents).forEach(([oid, oev]) => {
+          if (oev.detachedFrom === id) updates[`hallEvents/${oid}`] = null;
+        });
+        update(ref(db), updates);
+        closeView();
+      }));
+    }
     document.getElementById("hallViewOverlay").classList.add("open");
   }
 
-  document.getElementById("hallViewClose").onclick = () => document.getElementById("hallViewOverlay").classList.remove("open");
-  document.getElementById("hallViewOverlay").onclick = () => document.getElementById("hallViewOverlay").classList.remove("open");
-
-  document.getElementById("hallDeleteBtn").onclick = () => {
-    if (!pendingDeleteId) return;
-    if (!confirm("Diesen Termin wirklich löschen? Bei einem Regeltermin wird die komplette Wiederholung entfernt.")) return;
-    remove(ref(db, `hallEvents/${pendingDeleteId}`));
-    document.getElementById("hallViewOverlay").classList.remove("open");
-  };
+  document.getElementById("hallViewClose").onclick = closeView;
+  document.getElementById("hallViewOverlay").onclick = closeView;
 
   // ===================================================================
   // Start
